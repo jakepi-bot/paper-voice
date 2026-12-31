@@ -1,0 +1,62 @@
+# NOTICE
+
+## Project Code (MIT)
+
+Copyright (c) 2026 Paper Voice contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+## ESPHome Component Copies (MIT)
+
+The `components/` directory contains copies of ESPHome 2026.11.2 component
+sources (`microphone` and `micro_wake_word`).  The original components are
+licensed under the MIT license, as confirmed by ESPHome's metadata.  These
+copies have been modified only by adding pvdiag logging (per the comment in
+`components/microphone/microphone_source.cpp` and `components/micro_wake_word/streaming_model.cpp`).
+The MIT license permits such modifications and redistribution, provided the
+original copyright and license notices are retained, which they are.
+
+## Fonts (Bitstream Vera License)
+
+The `fonts/` directory contains DejaVuSans.ttf and DejaVuSans-Bold.ttf.
+These fonts are derived from the Bitstream Vera fonts, which are covered by the
+Bitstream Vera license (see `fonts/DejaVu-LICENSE.txt` for the full terms).
+The DejaVu changes are in the public domain; the original Bitstream Vera
+license applies, including the requirement that modified fonts be renamed to
+avoid the words "Bitstream" or "Vera".  No additional attribution beyond
+the license file is required.
+
+## ui_text.h
+
+Project source code, covered by the MIT license as above.
+
+## General
+
+This repository is a public, PII‑free release of Paper Voice, an ESPHome
+voice satellite for the Waveshare ESP32‑S3 e‑paper display.  The code is
+intended to be used with Home Assistant via the ESPHome integration; no
+private endpoints, tokens, or credentials are shipped.
+
+## License Summary
+
+- **Project code, helpers, README, LICENSE**: MIT (this file).
+- **ESPHome component copies**: MIT (original license).
+- **DejaVu fonts**: Bitstream Vera license (public domain changes).
+
+All files are provided "AS IS" without warranty of any kind.

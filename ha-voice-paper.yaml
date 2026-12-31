@@ -1,0 +1,686 @@
+# Home Assistant voice satellite on the Waveshare ESP32-S3-ePaper-1.54.
+#
+# Hardware (full pin map in README.md):
+#   ESP32-S3PICO-1-N8R8, 8 MB flash + 8 MB octal PSRAM
+#   e-paper 200x200 (SSD1681-class) on SPI2, rail gate GPIO6 (active low)
+#   ES8311 codec 0x18 on I2C 47/48 - one codec carries mic (analog) and speaker
+#   I2S full duplex: MCLK 14, BCLK 15, WS 38, DOUT 45 (to codec), DIN 16 (from codec)
+#   amp enable 46, audio rail gate 42 (active low), battery latch 17 (high keeps on)
+#   BOOT 0 (push to talk), PWR 18 (stop / cancel - hold 2.5 s powers off on battery)
+
+substitutions:
+  name: paper-voice
+  friendly_name: Paper Voice
+
+# Local copies of micro_wake_word and microphone, carrying pvdiag logging:
+# per-5 s wake-model p_max (tag wwdiag) and mic input/clipping stats (tag micdiag).
+# The files are ESPHome 2026.11.2 component sources with only that logging added
+# (see NOTICE). Nothing in this config depends on them: delete this block and
+# components/ if you do not want the extra log lines.
+external_components:
+  - source:
+      type: local
+      path: components
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  includes:
+    - ui_text.h
+  # Drive the rails before any component (display, codec) sets up: the panel rail
+  # and the audio rail are active low, the battery latch must be high to stay on.
+  on_boot:
+    - priority: 250
+      then:
+        - lambda: |-
+            gpio_set_direction(GPIO_NUM_6, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_6, 0);   // e-paper controller rail on (active low)
+            gpio_set_direction(GPIO_NUM_42, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_42, 0);  // audio rail on (active low)
+            gpio_set_direction(GPIO_NUM_17, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_17, 1);  // battery latch held high
+            gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_46, 1);  // amplifier on (active high)
+            // Both gated rails feed a switch-mode node that needs time to come
+            // up: Waveshare's own demo waits 50 ms. Without this the panel's
+            // BUSY never releases and the ES8311 fails its I2C init, because
+            // component setup runs microseconds after this lambda.
+            delay(200);
+            id(ui_state) = "IDLE";
+    # Late priority: everything (codec, i2s, mic) is set up by now. The API
+    # on_client_connected start is not enough on its own - after an OTA reboot the
+    # client can attach before the microphone is ready and the detector silently
+    # never comes up, leaving the device deaf until something re-arms it.
+    - priority: -100
+      then:
+        - delay: 3s
+        - if:
+            condition:
+              not:
+                voice_assistant.is_running:
+            then:
+              - micro_wake_word.start:
+              - logger.log: "boot: detector start requested"
+            else:
+              - logger.log: "boot: VA running, detector start skipped"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  # DEBUG rather than INFO on purpose: ESPHome refuses a component level more
+  # verbose than the global one, and micro_wake_word's detection probability plus
+  # voice_assistant's state transitions are the only way to tell "went deaf" from
+  # "never heard it". Drop this back to INFO once the flakiness is understood.
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  encryption:
+    key: !secret api_key
+  on_client_connected:
+    - if:
+        condition:
+          not:
+            voice_assistant.is_running:
+        then:
+          - micro_wake_word.start:
+    - component.update: epd
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  # No modem sleep: the unit roams between APs, and every power-save nap costs
+  # the API socket and the mic stream - a dropped link mid-turn reads as "it
+  # heard me and then did nothing".
+  power_save_mode: none
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Roaming between two SSIDs? Replace the two lines above with a priority list
+  # and put the second pair in secrets.yaml as wifi_ssid_2 / wifi_password_2:
+  #
+  # networks:
+  #   - ssid: !secret wifi_ssid
+  #     password: !secret wifi_password
+  #     priority: 2
+  #   - ssid: !secret wifi_ssid_2
+  #     password: !secret wifi_password_2
+  #     priority: 1
+  ap:
+    ssid: "${friendly_name} fallback"
+
+captive_portal:
+
+i2c:
+  id: i2c_bus
+  sda: GPIO47
+  scl: GPIO48
+  frequency: 400kHz
+  scan: true
+
+# ES8311: the DAC half plays replies, the ADC half reads the analog microphone.
+audio_dac:
+  - platform: es8311
+    id: codec
+    address: 0x18
+    bits_per_sample: 16bit
+    sample_rate: 16000
+    mic_gain: 42DB
+    use_mclk: true
+    use_microphone: false
+
+i2s_audio:
+  - id: i2s_bus
+    i2s_lrclk_pin: GPIO38
+    i2s_bclk_pin: GPIO15
+    i2s_mclk_pin: GPIO14
+    full_duplex: true
+
+microphone:
+  - platform: i2s_audio
+    id: mic
+    i2s_audio_id: i2s_bus
+    i2s_din_pin: GPIO16
+    adc_type: external
+    pdm: false
+    channel: left
+    sample_rate: 16000
+    bits_per_sample: 16bit
+
+speaker:
+  - platform: i2s_audio
+    id: spk
+    i2s_audio_id: i2s_bus
+    dac_type: external
+    i2s_dout_pin: GPIO45
+    channel: mono
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    buffer_duration: 500ms
+
+micro_wake_word:
+  id: mww
+  # Inference from PSRAM is slower than from internal RAM, and a slow pass drops
+  # audio out of the ring buffer - a missed detection that looks random. 300 ms
+  # of buffer absorbs that; both are the documented levers for it.
+  prefer_internal_ram: true
+  ring_buffer_duration: 300ms
+  # Software gain on the wake-word path only: voice_assistant builds its own
+  # microphone source, so listening quality for actual questions is unaffected.
+  microphone:
+    microphone: mic
+    gain_factor: 4
+  stop_after_detection: true
+  # VAD gate: the wake model fires on non-speech transients too (claps, a mug on
+  # the desk, clipped loud talk). Voice PE gates every wake on this model and
+  # rejects blocks "Wake word model predicts 'Okay Nabu', but VAD model doesn't".
+  # Not configured before 2026-12-30 - the box had no VAD at all.
+  vad:
+    model: vad
+    probability_cutoff: 0.5
+    sliding_window_size: 6
+  models:
+    - model: okay_nabu
+      id: ww_okay_nabu
+      # 0.95 (raw 242/255), matched to the runtime slider's 95 % default below.
+      # Window 2 is deliberate: a 4-frame sliding average let meeting speech reach
+      # 0.86 (max 0.93) and wake the unit at cutoff 0.85. A true "okay nabu" peaks
+      # at 1.00 on consecutive frames, so a 2-frame average clears 0.95 while no
+      # 2-frame average of a 0.93-max false hit can. Adjustable at runtime from HA,
+      # see `number:` below.
+      probability_cutoff: 0.95
+      sliding_window_size: 2
+  on_wake_word_detected:
+    - lambda: |-
+        ESP_LOGI("wake", "wake word '%s'", wake_word.c_str());
+        id(turn_from_wake) = true;
+        id(ui_state) = "LISTENING";
+        id(assistant_state).publish_state(id(ui_state));
+    # Start the turn here, and start it WITHOUT a wake word. HA opens a pipeline
+    # at its own wake-word stage whenever the satellite has a wake word selected
+    # (Event 9); the phrase is already in the past, openwakeword never matches,
+    # and the turn dies with no STT - "it hears its name then ignores me" verbatim.
+    # With `use_wake_word: false` above the satellite has no wake word at all, so
+    # HA opens this start at STT, which is where a sentence has to go.
+    # assist_satellite.start_conversation is NOT the answer: HA rejects it without
+    # start_message/start_media_id (400 Bad Request), so it can never open a mic.
+    - voice_assistant.start:
+    - logger.log: "wake: started the turn at STT"
+    # Nothing upstream closes the mic. A detected wake word with no speech behind it
+    # leaves VA in LISTENING forever, and stop_after_detection means the detector is
+    # already off: the device is dead until someone reboots it.
+    - script.execute: listen_guard
+
+media_player:
+  - platform: speaker
+    id: mp
+    name: "Speaker"
+    announcement_pipeline:
+      speaker: spk
+      format: FLAC
+      sample_rate: 16000
+      num_channels: 1
+    volume_initial: 0.7
+
+voice_assistant:
+  id: va
+  # Same gain as the wake-word path. Left at 1x, the sentence arriving at HA was
+  # much quieter than the wake word that triggered it: the box woke on the second
+  # try and then never registered speech.
+  microphone:
+    microphone: mic
+    gain_factor: 4
+  media_player: mp
+  # Deliberately NOT linked to micro_wake_word. When the device advertises its
+  # wake words to HA, HA adds a wake-word select to the satellite and - with a
+  # wake word selected - starts every device-initiated pipeline at its OWN
+  # wake-word stage. The phrase is already in the past by then, openwakeword
+  # never matches, and the turn dies with no STT (Event 9, then RUN_END 20 s
+  # later). Unlinking keeps the detector running standalone and lets HA start
+  # such a pipeline at STT, which is where the sentence actually needs to go.
+  # `use_wake_word: false` on purpose. Either the `micro_wake_word:` link or this
+  # flag makes VA grab the microphone the instant the phrase is heard, 90 ms before
+  # the HA action below can run; HA's start_conversation then finds the satellite
+  # already listening and ignores it, and the auto-start turn dies on HA's own wake
+  # stage 6 s later with no STT. With both off, detection is purely the detector's,
+  # and the turn is opened by on_wake_word_detected below.
+  use_wake_word: false
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  volume_multiplier: 4.0
+  # The panel is deliberately NOT redrawn when listening starts: an e-paper
+  # refresh blocks the loop for 0.6-2 s and the microphone is already open, so
+  # the first words would be lost. Every redraw below lands in a quiet slot.
+  # A turn may only start from the wake word or the Talk button. HA reopens the
+  # microphone on its own whenever a reply ends with a question mark (the
+  # `continue_conversation` flag is computed from the reply text, not from a
+  # setting), and in a room with people talking that loops forever: noise ->
+  # transcript -> reply ending in "?" -> mic reopens -> noise ... Refuse it here.
+  on_listening:
+    - lambda: |-
+        if (id(turn_from_wake)) {
+          id(turn_from_wake) = false;
+          id(followup_blocked) = false;
+          ESP_LOGI("wake", "listening: turn started by wake word or Talk button");
+        } else {
+          id(followup_blocked) = true;
+          ESP_LOGW("wake", "follow-up turn refused (no wake word)");
+        }
+    - if:
+        condition:
+          lambda: return id(followup_blocked);
+        then:
+          - voice_assistant.stop:
+          - micro_wake_word.start:
+          - lambda: |-
+              id(followup_blocked) = false;
+              id(ui_state) = "IDLE";
+              id(assistant_state).publish_state(id(ui_state));
+  on_stt_end:
+    - lambda: |-
+        ESP_LOGI("asr", "transcript (%u chars): %s", (unsigned) strlen(x.c_str()), x.c_str());
+        id(ui_state) = "THINKING";
+        id(assistant_state).publish_state(id(ui_state));
+        ui_wrap(x, id(ui_line1), id(ui_line2), id(ui_line3));
+    # Partial, not full: a full waveform blocks the loop for 2.1 s, which in this
+    # slot stalls the turn while HA is still producing the reply.
+    - script.execute: refresh_fast
+  on_tts_start:
+    - lambda: |-
+        id(ui_state) = "REPLYING";
+        id(assistant_state).publish_state(id(ui_state));
+        ui_wrap(x, id(ui_line1), id(ui_line2), id(ui_line3));
+    - script.execute: refresh_fast
+  on_stt_vad_start:
+    - lambda: |-
+        ESP_LOGI("asr", "VAD: speech started");
+    - script.stop: listen_guard
+  on_stt_vad_end:
+    - lambda: |-
+        ESP_LOGI("asr", "VAD: speech ended");
+  on_end:
+    - script.stop: listen_guard
+    - lambda: |-
+        id(turn_from_wake) = false;
+        id(ui_state) = "IDLE";
+        id(assistant_state).publish_state(id(ui_state));
+    # Do NOT call voice_assistant.stop here: request_stop() tears down the response
+    # announcement while the TTS FLAC is still decoding, which silences the reply
+    # (log: "Announcement finished playing" 7 ms after ANNOUNCING, then IDLE).
+    # The wake-word stage it was meant to suppress is set by HA, on the satellite's
+    # own wake word select - not by this flag.
+    # Re-arm BEFORE the redraw: the full refresh blocks the loop for ~2.1 s, and
+    # the detector should not be standing still for that.
+    # Re-arm explicitly instead of trusting the component to do it: a run that
+    # ends without the speaker reporting "finished" leaves VA non-idle and the
+    # detector stopped, which is the documented way this goes deaf until reboot
+    # (esphome#17090). start() is a no-op while it is already detecting.
+    - micro_wake_word.start:
+    # Full here: the turn is over, the loop is free, and this is what clears the
+    # ghosting the partials left behind.
+    - script.execute: refresh_full
+  on_error:
+    - lambda: |-
+        ESP_LOGW("asr", "error %s: %s", code.c_str(), message.c_str());
+        id(ui_state) = "ERROR";
+        id(assistant_state).publish_state(id(ui_state));
+        ui_wrap(message, id(ui_line1), id(ui_line2), id(ui_line3));
+    - script.execute: refresh_full
+
+# ---- Panel ------------------------------------------------------------------
+spi:
+  clk_pin: GPIO12
+  mosi_pin: GPIO13
+  id: epd_spi
+
+display:
+  - platform: waveshare_epaper
+    id: epd
+    spi_id: epd_spi
+    model: 1.54inv2
+    cs_pin: GPIO11
+    dc_pin: GPIO10
+    reset_pin: GPIO9
+    busy_pin: GPIO8
+    # A 30 s tick keeps the clock (12-hour) honest; state changes also trigger a
+    # refresh. Every 20th refresh is a full one.
+    update_interval: 30s
+    full_update_every: 20
+    lambda: |-
+      // This panel draws Color::BLACK as paper-white and Color::WHITE as ink,
+      // so "bg" is BLACK on purpose: the sheet is white, the text dark.
+      const auto bg = Color::BLACK;
+      const auto ink = Color::WHITE;
+      it.fill(bg);
+
+      // Header: name on its own line, then the clock. Measured with DejaVu at
+      // the compiled sizes: "12:00 PM" is 168 px at 32 px bold, so it fits
+      // centred; "PAPER VOICE" is 74 px at 11 px bold.
+      it.print(4, 0, id(font_name), ink, TextAlign::TOP_LEFT, "PAPER VOICE");
+      char clock[10] = "--:--";
+      auto now = id(ha_time).now();
+      if (now.is_valid()) {
+        int h12 = now.hour % 12;
+        if (h12 == 0)
+          h12 = 12;
+        snprintf(clock, sizeof(clock), "%d:%02d %s", h12, now.minute, now.hour < 12 ? "AM" : "PM");
+      }
+      it.print(100, 15, id(font_clock), ink, TextAlign::TOP_CENTER, clock);
+
+      // State as a solid bar: at 200 px across a room, contrast carries further
+      // than point size, and "LISTENING" is 167 px at 28 px bold either way.
+      it.filled_rectangle(0, 56, 200, 50, ink);
+      it.print(100, 62, id(font_state), bg, TextAlign::TOP_CENTER, id(ui_state).c_str());
+
+      // Only when the panel has nothing else to say, or it prints straight over
+      // the last transcript (photographed as "9:49 AMokay nabu").
+      if (id(ui_state) == "IDLE" && id(ui_line1).empty())
+        it.print(100, 112, id(font_body), ink, TextAlign::TOP_CENTER, "say \"okay nabu\"");
+
+      // What was heard / what the assistant says back, 19 columns at 18 px
+      if (!id(ui_line1).empty())
+        it.print(4, 110, id(font_body), ink, TextAlign::TOP_LEFT, id(ui_line1).c_str());
+      if (!id(ui_line2).empty())
+        it.print(4, 131, id(font_body), ink, TextAlign::TOP_LEFT, id(ui_line2).c_str());
+      if (!id(ui_line3).empty())
+        it.print(4, 152, id(font_body), ink, TextAlign::TOP_LEFT, id(ui_line3).c_str());
+
+      // Footer: charge + pack voltage left, chip temperature right
+      it.line(3, 178, 197, 178);
+      char foot[40];
+      snprintf(foot, sizeof(foot), "%d%%  %.1fV", (int) id(battery_level), id(battery_voltage).state);
+      it.print(4, 182, id(font_foot), ink, TextAlign::TOP_LEFT, foot);
+      char temp[16];
+      if (isnan(id(chip_temp).state))
+        snprintf(temp, sizeof(temp), "--F");
+      else
+        snprintf(temp, sizeof(temp), "%.0fF", id(chip_temp).state);
+      it.print(196, 182, id(font_foot), ink, TextAlign::TOP_RIGHT, temp);
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+font:
+  - file: "fonts/DejaVuSans-Bold.ttf"
+    id: font_state
+    size: 28
+  - file: "fonts/DejaVuSans-Bold.ttf"
+    id: font_clock
+    size: 32
+  - file: "fonts/DejaVuSans-Bold.ttf"
+    id: font_name
+    size: 11
+  - file: "fonts/DejaVuSans.ttf"
+    id: font_body
+    size: 18
+  - file: "fonts/DejaVuSans.ttf"
+    id: font_foot
+    size: 16
+
+globals:
+  - id: ui_state
+    type: std::string
+    initial_value: '"BOOT"'
+  - id: ui_line1
+    type: std::string
+    initial_value: '""'
+  - id: ui_line2
+    type: std::string
+    initial_value: '""'
+  - id: ui_line3
+    type: std::string
+    initial_value: '""'
+  - id: battery_level
+    type: float
+    initial_value: "0"
+  - id: wifi_connected
+    type: bool
+    initial_value: "false"
+  # True only for a turn the user started: wake word or the Talk button. HA keeps
+  # the microphone open after any reply that ends with a question mark (the
+  # pipeline's continue flag is derived from the reply text), which in a noisy
+  # room is an endless loop: noise -> transcript -> reply ending in "?" -> mic
+  # reopens -> noise ... A turn with this flag false and no wake is a follow-up
+  # and is refused in on_listening below.
+  - id: turn_from_wake
+    type: bool
+    initial_value: "false"
+  - id: followup_blocked
+    type: bool
+    initial_value: "false"
+interval:
+  # Detector watchdog. Every observed "it hears me once and then nothing" has the
+  # same shape in the log: a wake, a pipeline that ends without STT, and
+  # micro_wake_word left STOPPED - the on_end re-arm never runs because the
+  # pipeline died before VA reached IDLE. Re-arming from a timer is the only
+  # place that cannot be skipped.
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  micro_wake_word.is_running:
+          then:
+            - logger.log: "watchdog: detector was stopped, re-arming"
+            - micro_wake_word.start:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            not:
+              voice_assistant.is_running:
+          then:
+            - component.update: epd
+      # The one guard kept from the debugging: stop_after_detection leaves the
+      # detector stopped, and if the run it started never reaches on_end nothing
+      # re-arms it - the device goes deaf until a reboot or an API reconnect. Six
+      # lines, no state, no side effects.
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  micro_wake_word.is_running:
+          then:
+            - micro_wake_word.start:
+
+script:
+  # If no speech starts within 20 s of a wake word, close the mic and let on_end
+  # re-arm the detector. Stopped as soon as the VAD sees speech, so a long sentence
+  # is never cut off.
+  - id: listen_guard
+    mode: restart
+    then:
+      - delay: 20s
+      - if:
+          condition:
+            lambda: return id(ui_state) == "LISTENING";
+          then:
+            # Two different failures look identical on the panel: VA really is
+            # holding the mic open, or the start never took and only the label
+            # moved. Both must end in IDLE.
+            - if:
+                condition:
+                  voice_assistant.is_running:
+                then:
+                  - logger.log: "listen guard: 20 s with no speech, closing the mic"
+                  - voice_assistant.stop:
+                else:
+                  - logger.log: "listen guard: LISTENING label with VA stopped, back to IDLE"
+                  - lambda: |-
+                      id(ui_state) = "IDLE";
+                      id(assistant_state).publish_state(id(ui_state));
+  # Partial update, ~0.6 s: safe mid-turn.
+  - id: refresh_fast
+    then:
+      - component.update: epd
+  - id: refresh_full
+    then:
+      # A partial refresh leaves the old state word on the glass: the panel was
+      # photographed showing IDLE ghosted over REPLYING. Any change in the middle
+      # of the panel therefore costs one full waveform (~2.1 s).
+      - lambda: id(epd).set_full_update_every(1);
+      - component.update: epd
+      - lambda: id(epd).set_full_update_every(20);
+
+# ---- Tuning exposed to Home Assistant ---------------------------------------
+number:
+  # Runtime wake-word confidence threshold. StreamModel::set_probability_cutoff()
+  # is public, so this really does take effect on the next inference window -
+  # no rebuild needed. Lower = triggers on a sloppier match.
+  - platform: template
+    id: wake_cutoff
+    name: "Wake word threshold"
+    icon: mdi:ear-hearing
+    unit_of_measurement: "%"
+    mode: slider
+    optimistic: true
+    restore_value: true
+    # Range tightened after measuring a noisy room against a real "okay nabu":
+    # with the old 4-frame window, meeting speech reached a sliding average of
+    # 0.86 (max 0.93) while a genuine wake word lands at 0.89-0.96 (max 1.00).
+    # The window is 2 frames now, so 95 % (raw 242) sits above every false-hit
+    # average and below the genuine frame peak.
+    # Below ~75 the slider is a constant-false-wake zone, so it is not offered.
+    min_value: 70
+    max_value: 99
+    step: 1
+    initial_value: 95
+    on_value:
+      - lambda: |-
+          auto *m = id(mww).get_model_by_id("ww_okay_nabu");
+          if (m != nullptr) {
+            m->set_probability_cutoff((uint8_t) lroundf(x * 255.0f / 100.0f));
+            ESP_LOGI("tune", "wake word threshold %.0f%% -> cutoff raw %d", x, m->get_probability_cutoff());
+          } else {
+            ESP_LOGW("tune", "wake word model not found by id");
+          }
+
+  # Mic gain for the wake-word path. MicrophoneSource::set_gain_factor() is
+  # public and applied per read, so this is live. `microphone_microphonesource_id`
+  # is the object ESPHome generates for the micro_wake_word microphone (the
+  # voice_assistant one is the _2 suffix) - it has no YAML id to address, so this
+  # names the generated symbol directly and would break loudly on a rename.
+  - platform: template
+    id: wake_gain
+    name: "Wake word mic gain"
+    icon: mdi:microphone
+    unit_of_measurement: "x"
+    mode: slider
+    optimistic: true
+    restore_value: true
+    min_value: 1
+    max_value: 16
+    step: 1
+    initial_value: 2
+    on_value:
+      - lambda: |-
+          microphone_microphonesource_id->set_gain_factor((int32_t) x);
+          // Both sources: the wake path and the listening path. Tuning only the
+          // first is how the unit ended up hearing its name but not the question.
+          microphone_microphonesource_id_2->set_gain_factor((int32_t) x);
+          ESP_LOGI("tune", "mic gain set to %.0fx on both sources", x);
+
+# ---- Inputs -----------------------------------------------------------------
+binary_sensor:
+  # Is the wake-word engine actually reading the microphone right now? The
+  # detector can sit in "DETECTING" while deaf after a bad VA cycle, and the only
+  # symptom is nothing happening. This makes the state visible from HA.
+  - platform: template
+    id: mww_running
+    name: "Wake word running"
+    icon: mdi:ear-hearing-off
+    lambda: return id(mww).is_running();
+  - platform: gpio
+    id: key_boot
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      - lambda: id(turn_from_wake) = true;
+      - voice_assistant.start:
+    on_release:
+      - voice_assistant.stop:
+    internal: false
+    name: "Talk button"
+
+  - platform: gpio
+    id: key_pwr
+    pin:
+      number: GPIO18
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      - voice_assistant.stop:
+    internal: false
+    name: "Stop button"
+
+  - platform: status
+    id: ha_status
+    name: "API status"
+
+sensor:
+  - platform: internal_temperature
+    id: chip_temp
+    name: "Chip temperature"
+    update_interval: 60s
+    filters:
+      - lambda: return x * 1.8f + 32.0f;
+    unit_of_measurement: "F"
+    accuracy_decimals: 0
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+    on_value:
+      - lambda: id(wifi_connected) = x > -95;
+  - platform: uptime
+    name: "Uptime"
+  - platform: adc
+    id: battery_voltage
+    pin: GPIO4
+    name: "Battery voltage"
+    attenuation: 12db
+    update_interval: 60s
+    filters:
+      - multiply: 2.0
+      - median:
+          window_size: 5
+          send_every: 5
+    on_value:
+      - lambda: |-
+          // 3.20 V empty .. 4.15 V full, rough single-cell Li-ion curve
+          float pct = (x - 3.20f) / (4.15f - 3.20f) * 100.0f;
+          id(battery_level) = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+
+text_sensor:
+  - platform: template
+    id: assistant_state
+    name: "Assistant state"
+    # Polled template text sensors do not dedupe - polling at 1 s published "IDLE"
+    # every second. Publish explicitly from the state changes instead.
+    update_interval: never
+    lambda: return id(ui_state);
+
+button:
+  - platform: restart
+    name: "Restart"

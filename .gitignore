@@ -1,0 +1,14 @@
+# ESPHome build output
+/.esphome/
+# Real secrets stay local
+/secrets.yaml
+# Build / run logs
+build.log
+run.log
+*.log
+# Flash helpers and firmware images
+*.bin
+*.elf
+# Python
+__pycache__/
+*.pyc
